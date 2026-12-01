@@ -117,6 +117,17 @@ BASE_SPLIT_RESERVE = _env_float("BASE_SPLIT_RESERVE", 0.05)
 #   target = min(raw, PREPOSITION_RATE_CEIL) — no clamp-to-floor on success paths
 #   PREPOSITION_FALLBACK_RATE: insufficient candles, API empty, touch infeasible
 PREPOSITION_PERIOD = _env_int("PREPOSITION_PERIOD", 120)
+# Below this daily rate (~9% simple APY), rest the short tenor instead of locking
+# PREPOSITION_PERIOD. A low fill then returns in days, not a quarter.
+PREPOSITION_LOW_RATE_PERIOD = _env_int("PREPOSITION_LOW_RATE_PERIOD", 10)
+PREPOSITION_LONG_MIN_RATE = _env_float("PREPOSITION_LONG_MIN_RATE", 0.09 / 365.0)
+# Max resting age for a long offer kept at/above LONG_MIN_RATE while the target is
+# below it. Defaults to one touch window: unfilled for a full window means the
+# market is not taking that rate.
+PREPOSITION_LONG_KEEP_HOURS = _env_int("PREPOSITION_LONG_KEEP_HOURS", 48)
+# Tenors used by the 2d/30d ladders. classify_offers tells preposition apart by
+# period alone, so a preposition tenor equal to one of these would swallow ladder offers.
+_LADDER_PERIODS = (2, 30)
 # CEIL caps touch success only; keep high so spike raw is not clipped. Fallback is separate (low).
 PREPOSITION_RATE_CEIL = _env_float("PREPOSITION_RATE_CEIL", 0.0050)
 PREPOSITION_FALLBACK_RATE = _env_float("PREPOSITION_FALLBACK_RATE", 0.00040)
@@ -234,6 +245,39 @@ def _validate_config() -> None:
             f"PREPOSITION_REFRESH_HOURS ({PREPOSITION_REFRESH_HOURS}) must be >= 0 "
             "(0 disables age-based refresh)"
         )
+    if not (2 <= PREPOSITION_PERIOD <= 120):
+        errors.append(f"PREPOSITION_PERIOD ({PREPOSITION_PERIOD}) must be in [2, 120]")
+    if not (2 <= PREPOSITION_LOW_RATE_PERIOD <= 120):
+        errors.append(
+            f"PREPOSITION_LOW_RATE_PERIOD ({PREPOSITION_LOW_RATE_PERIOD}) must be in [2, 120]"
+        )
+    for name, value in (
+        ("PREPOSITION_PERIOD", PREPOSITION_PERIOD),
+        ("PREPOSITION_LOW_RATE_PERIOD", PREPOSITION_LOW_RATE_PERIOD),
+    ):
+        if value in _LADDER_PERIODS:
+            errors.append(
+                f"{name} ({value}) must not equal a ladder tenor {_LADDER_PERIODS}; "
+                "offers are classified by period, so ladder offers would be counted as preposition"
+            )
+    if PREPOSITION_LONG_KEEP_HOURS < 0:
+        errors.append(
+            f"PREPOSITION_LONG_KEEP_HOURS ({PREPOSITION_LONG_KEEP_HOURS}) must be >= 0"
+        )
+    if PREPOSITION_LOW_RATE_PERIOD > PREPOSITION_PERIOD:
+        errors.append(
+            f"PREPOSITION_LOW_RATE_PERIOD ({PREPOSITION_LOW_RATE_PERIOD}) must be <= "
+            f"PREPOSITION_PERIOD ({PREPOSITION_PERIOD})"
+        )
+    if PREPOSITION_LONG_MIN_RATE <= 0:
+        errors.append(
+            f"PREPOSITION_LONG_MIN_RATE ({PREPOSITION_LONG_MIN_RATE}) must be > 0"
+        )
+    if PREPOSITION_LONG_MIN_RATE >= PREPOSITION_RATE_CEIL:
+        errors.append(
+            f"PREPOSITION_LONG_MIN_RATE ({PREPOSITION_LONG_MIN_RATE}) must be < "
+            f"PREPOSITION_RATE_CEIL ({PREPOSITION_RATE_CEIL})"
+        )
     if not (0 < LADDER_LOW_PCT < LADDER_HIGH_PCT <= 100):
         errors.append(
             f"LADDER_LOW_PCT ({LADDER_LOW_PCT}) must be < LADDER_HIGH_PCT "
@@ -290,6 +334,11 @@ def setup() -> List[Tenant]:
         f"min_avg_hits={PREPOSITION_MIN_AVG_TOUCHES} "
         f"ceil={PREPOSITION_RATE_CEIL} fallback={PREPOSITION_FALLBACK_RATE} "
         f"prep_refresh_age_h={PREPOSITION_REFRESH_HOURS} "
+        f"long_min_rate={PREPOSITION_LONG_MIN_RATE:.8f} "
+        f"(~{PREPOSITION_LONG_MIN_RATE * 365 * 100:.2f}% APY) "
+        f"low_rate_period={PREPOSITION_LOW_RATE_PERIOD}d "
+        f"long_period={PREPOSITION_PERIOD}d "
+        f"long_keep_h={PREPOSITION_LONG_KEEP_HOURS} "
         f"keep_max_prepo={_pmax}"
     )
     tenants = load_tenants()
@@ -778,6 +827,21 @@ def _funding_offer_created_ms(o: FundingOffer) -> Optional[int]:
     return None
 
 
+def preposition_period_for_rate(rate: float) -> int:
+    """Tenor for a new preposition offer at this daily rate.
+
+    At or above PREPOSITION_LONG_MIN_RATE, lock PREPOSITION_PERIOD.
+    Below it, use PREPOSITION_LOW_RATE_PERIOD so a fill does not warehouse
+    capital at a low rate. Identical periods disable the split.
+    """
+    if (
+        PREPOSITION_LOW_RATE_PERIOD != PREPOSITION_PERIOD
+        and rate < PREPOSITION_LONG_MIN_RATE
+    ):
+        return PREPOSITION_LOW_RATE_PERIOD
+    return PREPOSITION_PERIOD
+
+
 def classify_offers(
     offers: List[FundingOffer],
     currency: str,
@@ -785,11 +849,15 @@ def classify_offers(
 ) -> Dict[str, List[FundingOffer]]:
     """Bucket pending lending offers:
 
-    kept_prep — 120d offers we KEEP on the book this round (meet target/tolerance).
+    kept_prep — preposition offers we KEEP this round. That is the tenor
+    ``preposition_period_for_rate`` would place now, within tolerance of target,
+    plus long-tenor offers still at or above PREPOSITION_LONG_MIN_RATE while the
+    live target is below that floor (those stay up as the high-rate waiting net).
 
     cancel_queue — everything else WE own on the book here: will be canceled and replaced
       per the new ladder/spike/preposition plan when the loop runs submit (includes stale
-      120d flagged for PREPOSITION_REFRESH, bad rate bands, KEEP_MAX trims, wrong tenor).
+      preposition flagged for PREPOSITION_REFRESH, long offers below the floor, bad rate
+      bands, KEEP_MAX trims, wrong tenor).
 
     Naming note: unrelated to borrowers; these are OUR resting offers."""
     cur = (currency or "").upper()
@@ -797,6 +865,11 @@ def classify_offers(
     kept_prep: List[FundingOffer] = []
     cancel_queue: List[FundingOffer] = []
     refresh_ms = PREPOSITION_REFRESH_HOURS * 3600 * 1000 if PREPOSITION_REFRESH_HOURS > 0 else 0
+    long_keep_ms = PREPOSITION_LONG_KEEP_HOURS * 3600 * 1000
+    desired = preposition_period_for_rate(prep_target_rate)
+    long_p = PREPOSITION_PERIOD
+    short_p = PREPOSITION_LOW_RATE_PERIOD
+    split_tenor = short_p != long_p
 
     for o in offers or []:
         sym = getattr(o, "symbol", "") or ""
@@ -808,27 +881,68 @@ def classify_offers(
         except (TypeError, ValueError, AttributeError):
             cancel_queue.append(o)
             continue
-        if (
-            period == PREPOSITION_PERIOD
-            and PREPOSITION_KEEP_MAX_RATE is not None
-            and rate > PREPOSITION_KEEP_MAX_RATE
-        ):
+
+        preposition_tenor = period == long_p or (split_tenor and period == short_p)
+        if not preposition_tenor:
             cancel_queue.append(o)
             continue
 
-        if period == PREPOSITION_PERIOD and refresh_ms > 0:
+        if PREPOSITION_KEEP_MAX_RATE is not None and rate > PREPOSITION_KEEP_MAX_RATE:
+            cancel_queue.append(o)
+            continue
+
+        # A long offer under the floor can still be taken for PREPOSITION_PERIOD.
+        # Pull it and replace at the tenor this target actually warrants.
+        if split_tenor and period == long_p and rate < PREPOSITION_LONG_MIN_RATE:
+            log(
+                "Preposition below long-min: period=%sd rate=%s (~%.2f%% APY) id=%s "
+                "< %.8f (~%.2f%% APY) -> reschedule %sd"
+                % (
+                    period,
+                    rate,
+                    rate * 365.0 * 100.0,
+                    getattr(o, "id", "?"),
+                    PREPOSITION_LONG_MIN_RATE,
+                    PREPOSITION_LONG_MIN_RATE * 365.0 * 100.0,
+                    desired,
+                )
+            )
+            cancel_queue.append(o)
+            continue
+
+        # Keep a long offer that is already worth locking past the normal refresh
+        # age while the live target is below the floor, so it keeps its queue spot
+        # for a high-rate fill. Bounded by PREPOSITION_LONG_KEEP_HOURS: the target
+        # sits below this rate, so the market may not take it for weeks, and it
+        # blocks the whole preposition bucket from redeploying meanwhile.
+        preserve_long = (
+            split_tenor
+            and period == long_p
+            and desired == short_p
+            and rate >= PREPOSITION_LONG_MIN_RATE
+        )
+        age_limit_ms = max(refresh_ms, long_keep_ms) if preserve_long and refresh_ms > 0 else refresh_ms
+
+        if age_limit_ms > 0:
             cms = _funding_offer_created_ms(o)
-            if cms is not None and now_ms - cms >= refresh_ms:
+            if cms is not None and now_ms - cms >= age_limit_ms:
                 age_h = (now_ms - cms) / 3_600_000.0
                 cancel_queue.append(o)
                 log(
-                    "Preposition refresh: period=%sd rate=%s id=%s "
-                    "created_age_h=%.1f >= %dh -> reschedule"
-                    % (period, rate, getattr(o, "id", "?"), age_h, PREPOSITION_REFRESH_HOURS)
+                    "Preposition %s: period=%sd rate=%s id=%s "
+                    "created_age_h=%.1f >= %.0fh -> reschedule"
+                    % (
+                        "long-keep expired" if preserve_long else "refresh",
+                        period,
+                        rate,
+                        getattr(o, "id", "?"),
+                        age_h,
+                        age_limit_ms / 3_600_000.0,
+                    )
                 )
                 continue
 
-        if period == PREPOSITION_PERIOD and rate + PREPOSITION_TOLERANCE >= prep_target_rate:
+        if (preserve_long or period == desired) and rate + PREPOSITION_TOLERANCE >= prep_target_rate:
             kept_prep.append(o)
         else:
             cancel_queue.append(o)
@@ -977,7 +1091,8 @@ def build_base_orders(
       target_2d   = split_budget_notional * BASE_SPLIT_2D
       target_120d = split_budget_notional * BASE_SPLIT_120D_PREPOSITION
 
-    Subtract already-kept prep from the 120d target to get incremental prep_topup only.
+    Subtract already-kept prep from the long-bucket target to get incremental prep_topup only.
+    The top-up tenor follows ``preposition_period_for_rate(prep_target_rate)``.
 
     Orders still cannot spend more than ``available_capital`` on NEW offers (clip 2d).
     Fallback priority when sub-minimum: 2d first (easiest to fill).
@@ -986,6 +1101,7 @@ def build_base_orders(
     target_2d = split_budget_notional * BASE_SPLIT_2D
     target_120d = split_budget_notional * BASE_SPLIT_120D_PREPOSITION
     prep_topup = max(0.0, target_120d - kept_prep_notional)
+    prep_period = preposition_period_for_rate(prep_target_rate)
 
     if target_2d + prep_topup > available_capital:
         target_2d = max(0.0, available_capital - prep_topup)
@@ -994,7 +1110,9 @@ def build_base_orders(
         f"Base mode (pre-redistribute): available={available_capital:.2f} "
         f"split_budget_notional={split_budget_notional:.2f} (incl_kept_prep={kept_prep_notional:.2f}) "
         f"target_2d={target_2d:.2f} target_120d={target_120d:.2f} "
-        f"kept_prep_notional={kept_prep_notional:.2f} prep_topup={prep_topup:.2f}"
+        f"kept_prep_notional={kept_prep_notional:.2f} prep_topup={prep_topup:.2f} "
+        f"prep_period={prep_period}d prep_rate={prep_target_rate:.8f} "
+        f"(~{prep_target_rate * 365 * 100:.2f}% APY)"
     )
 
     merged = _redistribute_sub_minimum_buckets([
@@ -1008,7 +1126,7 @@ def build_base_orders(
     actual_2d_final = merged_map.get("2d", 0.0)
 
     if topup_final + 1e-9 >= BITFINEX_MIN_FUNDING_ORDER_USD:
-        orders.append((round(topup_final, 8), prep_target_rate, PREPOSITION_PERIOD))
+        orders.append((round(topup_final, 8), prep_target_rate, prep_period))
     if actual_2d_final + 1e-9 >= BITFINEX_MIN_FUNDING_ORDER_USD:
         orders.extend(
             _ladder_orders(
@@ -1037,7 +1155,8 @@ def build_spike_orders(
       prep_topup_120d = max(0, target_120d - kept_prep_notional)
 
     Clip 2d/30d + top-ups so aggregate NEW offer notional <= available_capital.
-    Fallback priority when sub-minimum: 120d > 30d > 2d (favor long tenor).
+    The preposition top-up tenor follows ``preposition_period_for_rate`` (same gate as base).
+    Fallback priority when sub-minimum: preposition bucket > 30d > 2d.
     """
     split = SPIKE_SPLIT_L1 if level == 1 else SPIKE_SPLIT_L2
 
@@ -1046,6 +1165,7 @@ def build_spike_orders(
     target_30d = split_budget_notional * split[30]
     target_120d = split_budget_notional * split[120]
     prep_topup_120d = max(0.0, target_120d - kept_prep_notional)
+    prep_period = preposition_period_for_rate(prep_target_rate)
 
     # Cap 2d + 30d so we don't overcommit available_capital.
     slot_for_short = max(0.0, available_capital - prep_topup_120d)
@@ -1060,7 +1180,9 @@ def build_spike_orders(
         f"split_budget_notional={split_budget_notional:.2f} (incl_kept_prep={kept_prep_notional:.2f}) "
         f"split={split} target_2d={target_2d:.2f} target_30d={target_30d:.2f} "
         f"target_120d={target_120d:.2f} prep_topup_120d={prep_topup_120d:.2f} "
-        f"kept_prep_notional={kept_prep_notional:.2f}"
+        f"kept_prep_notional={kept_prep_notional:.2f} "
+        f"prep_period={prep_period}d prep_rate={prep_target_rate:.8f} "
+        f"(~{prep_target_rate * 365 * 100:.2f}% APY)"
     )
 
     merged = _redistribute_sub_minimum_buckets([
@@ -1076,7 +1198,7 @@ def build_spike_orders(
     budget_2d_final = merged_map.get("2d", 0.0)
 
     if topup_120d_final + 1e-9 >= BITFINEX_MIN_FUNDING_ORDER_USD:
-        orders.append((round(topup_120d_final, 8), prep_target_rate, PREPOSITION_PERIOD))
+        orders.append((round(topup_120d_final, 8), prep_target_rate, prep_period))
     if budget_30d_final + 1e-9 >= BITFINEX_MIN_FUNDING_ORDER_USD:
         orders.extend(
             _ladder_orders(

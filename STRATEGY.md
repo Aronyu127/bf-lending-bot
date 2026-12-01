@@ -115,7 +115,7 @@ raw     = r* × PREPOSITION_P99_MULT
 target  = min(raw, PREPOSITION_RATE_CEIL)
 ```
 
-成功路徑**不再**對 `target` 施加「下限 clamp」；只靠 touch 算出 `raw`，再用 **`CEIL` 做上沿**。
+成功路徑**不再**對 `target` 施加「下限 clamp」；只靠 touch 算出 `raw`，再用 **`CEIL` 做上沿**。利率太低時不抬價，改縮短天期（見下一節）。
 
 - **`PREPOSITION_FALLBACK_RATE`**：僅在 **資料不足、candle API 異常 touch 約束無解、或算出無效 raw** 時用作本輪目標利率（並須 `≤ PREPOSITION_RATE_CEIL`）；預設偏低，避免算不出 touch 時掛離譜高利。
 - **`PREPOSITION_RATE_CEIL`**：僅在 **touch 成功** 時限制 `raw`；預設偏高，讓市場尖峰算出來的 `raw` 多半能原樣掛出；若 `raw` 仍超過 ceil 才壓頂並 WARNING。
@@ -123,11 +123,24 @@ target  = min(raw, PREPOSITION_RATE_CEIL)
 
 資料不足／touch 約束無解／無效結果 → **`PREPOSITION_FALLBACK_RATE`**。
 
+### 低利改短天期
+
+`target` 決定本輪預掛天期（base 與 spike 同一條）：
+
+- **`target` < `PREPOSITION_LONG_MIN_RATE`**（預設日利率 `0.09/365`，約 **9%** 簡單年化）→ 掛 **`PREPOSITION_LOW_RATE_PERIOD`**（預設 **10** 天）
+- **`target` ≥ `PREPOSITION_LONG_MIN_RATE`** → 掛 **`PREPOSITION_PERIOD`**（預設 **120** 天）
+
+配比不變，仍是那一桶預掛資金；只是低利成交後最多鎖 10 天，利率回到門檻以上才鎖 120 天。已成交的 Funding Credits 撤不回。
+
+簿上尚未成交的長單，若利率 **低於** 門檻，下一輪撤掉，改掛本輪該用的天期，避免繼續被一次借走鎖三個月。利率 **已達** 門檻的 120 天預掛，在目前 `target` 仍低於門檻時可超過 `PREPOSITION_REFRESH_HOURS` 繼續留在簿上，保住排隊位置等高利成交；但最多留到 **`PREPOSITION_LONG_KEEP_HOURS`**（預設 **48** 小時，一個 touch 視窗）。這時 target 低於它的利率，市場可能幾週都不借，而它佔著整個預掛額度不讓資金改掛，所以要有上限。到期後撤掉，依當下 target 重掛。
+
+預掛天期**不能**設成 2 或 30：梯子單用這兩個天期，而 `classify_offers` 只看天數分辨預掛，撞到會把梯子單算成預掛。啟動驗證會直接報錯。
+
 ### Preposition 留在場上 vs 逾時重掛
 
-符合 **120d 預掛** 且 **`rate + tolerance ≥ target`** 的掛單預設**保留**（含比目標高的限價）。
+符合**本輪預掛天期**且 **`rate + tolerance ≥ target`** 的掛單預設**保留**（含比目標高的限價）。`target` 升回門檻以上時，簿上的短天期預掛改列可撤，資金改去掛 120 天。
 
-若 REST 回傳的 **`MTS_CREATED`** 起算已超過 **`PREPOSITION_REFRESH_HOURS`**（預設 **24**，約一天），該筆視為「盤上放太久」，改列為**可撤**，下一輪會取消並依**重新計算的 touch 目標**再掛（避免永遠卡在同一張單）。
+若 REST 回傳的 **`MTS_CREATED`** 起算已超過 **`PREPOSITION_REFRESH_HOURS`**（預設 **24**，約一天），該筆視為「盤上放太久」，改列為**可撤**，下一輪會取消並依**重新計算的 touch 目標**再掛（避免永遠卡在同一張單）。上一節保留的高利 120 天單改用 `max(PREPOSITION_REFRESH_HOURS, PREPOSITION_LONG_KEEP_HOURS)` 當逾時。
 
 **`PREPOSITION_REFRESH_HOURS=0`** 可關閉此行為。
 
@@ -219,7 +232,10 @@ Spike **只改**本輪 `build_*_orders` 的 **2d／30d／120d 配比**；**不�
 ### Preposition
 | 變數 | 預設 | 用途 |
 |------|------|------|
-| `PREPOSITION_PERIOD` | 120 | 預掛天期 |
+| `PREPOSITION_PERIOD` | 120 | `target` 達到 `PREPOSITION_LONG_MIN_RATE` 時的預掛天期 |
+| `PREPOSITION_LOW_RATE_PERIOD` | 10 | `target` 低於門檻時的預掛天期 |
+| `PREPOSITION_LONG_MIN_RATE` | `0.09/365`（約 9%） | 低於此日利率改掛短天期；達到才鎖 `PREPOSITION_PERIOD` |
+| `PREPOSITION_LONG_KEEP_HOURS` | 48 | target 低於門檻時，已達門檻的長單最多保留幾小時（不小於 `PREPOSITION_REFRESH_HOURS`） |
 | `PREPOSITION_RATE_CEIL` | 0.0050 | touch 成功時 `raw` 上限（偏高，方便吃到尖峰；約 182% 簡單年化才會碰到） |
 | `PREPOSITION_FALLBACK_RATE` | 0.00040 | touch 失敗時專用（偏低、約 15% 簡單年化；與 CEIL 無關，不會自動變高） |
 | `PREPOSITION_P99_MULT` | 0.98 | raw 對 r* 的乘數 |
@@ -277,4 +293,4 @@ Spike **只改**本輪 `build_*_orders` 的 **2d／30d／120d 配比**；**不�
 
 ---
 
-**最後更新**：2026-05-22
+**最後更新**：2026-12-01

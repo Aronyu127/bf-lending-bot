@@ -3,12 +3,15 @@
 Expectations aligned with STRATEGY / start.py behavior:
   - Credits: single rollup (count rows + sum abs(amount)), no loan subclasses.
   - Preposition touch: sliding-window avg hit-count vs threshold r*.
+  - Preposition tenor: below LONG_MIN_RATE rest the short period; at/above lock the long period.
   - Spike: disjoint recent vs baseline windows and level rules.
 """
 
 
 import ast
+import time
 import unittest
+from unittest import mock
 
 import start as s
 
@@ -64,6 +67,148 @@ class TestPrepositionTouchMath(unittest.TestCase):
         self.assertAlmostEqual(rs, h, delta=1e-12)
         clipped = min(rs * s.PREPOSITION_P99_MULT, s.PREPOSITION_RATE_CEIL)
         self.assertLess(clipped, s.PREPOSITION_RATE_CEIL + 1e-12)
+
+
+class _Offer:
+    def __init__(self, period, rate, offer_id, mts_created=None, amount=1000.0, symbol="fUSD"):
+        self.period = period
+        self.rate = rate
+        self.id = offer_id
+        self.mts_created = mts_created
+        self.amount = amount
+        self.symbol = symbol
+
+
+def _apy(pct: float) -> float:
+    return pct / 100.0 / 365.0
+
+
+class TestPrepositionTenor(unittest.TestCase):
+    def test_defaults_match_low_rate_lock_guard(self):
+        self.assertEqual(s.PREPOSITION_PERIOD, 120)
+        self.assertEqual(s.PREPOSITION_LOW_RATE_PERIOD, 10)
+        self.assertAlmostEqual(s.PREPOSITION_LONG_MIN_RATE, 0.09 / 365.0)
+
+    def test_period_switches_at_long_min_rate(self):
+        floor = s.PREPOSITION_LONG_MIN_RATE
+        self.assertEqual(s.preposition_period_for_rate(floor * 0.99), s.PREPOSITION_LOW_RATE_PERIOD)
+        self.assertEqual(s.preposition_period_for_rate(_apy(7.11)), s.PREPOSITION_LOW_RATE_PERIOD)
+        self.assertEqual(s.preposition_period_for_rate(floor), s.PREPOSITION_PERIOD)
+        self.assertEqual(s.preposition_period_for_rate(_apy(12.8)), s.PREPOSITION_PERIOD)
+
+    def _prep_orders(self, orders):
+        return [o for o in orders if o[2] not in (2, 30)]
+
+    def test_base_low_target_rests_short_period(self):
+        rate = _apy(7.11)
+        orders = s.build_base_orders(10_000.0, 0.0, rate, (rate, rate * 1.05))
+        prep = self._prep_orders(orders)
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(prep[0][2], s.PREPOSITION_LOW_RATE_PERIOD)
+        self.assertAlmostEqual(prep[0][1], rate)
+
+    def test_base_high_target_rests_long_period(self):
+        rate = s.PREPOSITION_LONG_MIN_RATE
+        orders = s.build_base_orders(10_000.0, 0.0, rate, (_apy(7), _apy(8)))
+        prep = self._prep_orders(orders)
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(prep[0][2], s.PREPOSITION_PERIOD)
+        self.assertAlmostEqual(prep[0][1], rate)
+
+    def test_spike_low_target_also_rests_short_period(self):
+        rate = _apy(7.2)
+        orders = s.build_spike_orders(
+            10_000.0, 2, 0.0, rate, (_apy(7), _apy(8)), (_apy(7), _apy(8))
+        )
+        prep = self._prep_orders(orders)
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(prep[0][2], s.PREPOSITION_LOW_RATE_PERIOD)
+
+    def test_spike_high_target_rests_long_period(self):
+        rate = _apy(12.8)
+        orders = s.build_spike_orders(
+            10_000.0, 1, 0.0, rate, (_apy(7), _apy(8)), (_apy(7), _apy(8))
+        )
+        prep = self._prep_orders(orders)
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(prep[0][2], s.PREPOSITION_PERIOD)
+
+
+class TestClassifyOffersTenor(unittest.TestCase):
+    def _buckets(self, offers, target):
+        out = s.classify_offers(offers, "fUSD", target)
+        return out["kept_prep"], out["cancel_queue"]
+
+    def test_low_target_cancels_long_offer_below_floor(self):
+        offer = _Offer(s.PREPOSITION_PERIOD, _apy(7.69), 1)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [])
+        self.assertEqual(cancel, [offer])
+
+    def test_low_target_keeps_long_offer_at_or_above_floor_past_refresh(self):
+        stale = int(time.time() * 1000) - (s.PREPOSITION_REFRESH_HOURS + 5) * 3_600_000
+        offer = _Offer(s.PREPOSITION_PERIOD, _apy(12.0), 2, mts_created=stale)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [offer])
+        self.assertEqual(cancel, [])
+
+    def test_low_target_cancels_long_offer_past_long_keep_hours(self):
+        hours = max(s.PREPOSITION_LONG_KEEP_HOURS, s.PREPOSITION_REFRESH_HOURS) + 1
+        stale = int(time.time() * 1000) - hours * 3_600_000
+        offer = _Offer(s.PREPOSITION_PERIOD, _apy(12.0), 8, mts_created=stale)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [])
+        self.assertEqual(cancel, [offer])
+
+    def test_long_keep_shorter_than_refresh_falls_back_to_refresh(self):
+        with mock.patch.object(s, "PREPOSITION_LONG_KEEP_HOURS", 1):
+            hours = s.PREPOSITION_REFRESH_HOURS - 1
+            fresh_enough = int(time.time() * 1000) - hours * 3_600_000
+            offer = _Offer(s.PREPOSITION_PERIOD, _apy(12.0), 9, mts_created=fresh_enough)
+            kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [offer])
+        self.assertEqual(cancel, [])
+
+    def test_low_target_keeps_fresh_short_offer_near_target(self):
+        fresh = int(time.time() * 1000) - 60_000
+        offer = _Offer(s.PREPOSITION_LOW_RATE_PERIOD, _apy(7.2), 3, mts_created=fresh)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [offer])
+        self.assertEqual(cancel, [])
+
+    def test_low_target_refreshes_stale_short_offer(self):
+        stale = int(time.time() * 1000) - (s.PREPOSITION_REFRESH_HOURS + 2) * 3_600_000
+        offer = _Offer(s.PREPOSITION_LOW_RATE_PERIOD, _apy(7.2), 4, mts_created=stale)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [])
+        self.assertEqual(cancel, [offer])
+
+    def test_high_target_cancels_short_offer_and_keeps_long(self):
+        fresh = int(time.time() * 1000) - 60_000
+        short = _Offer(s.PREPOSITION_LOW_RATE_PERIOD, _apy(8.9), 5, mts_created=fresh)
+        long = _Offer(s.PREPOSITION_PERIOD, _apy(12.0), 6, mts_created=fresh)
+        kept, cancel = self._buckets([short, long], _apy(12.0))
+        self.assertEqual(kept, [long])
+        self.assertEqual(cancel, [short])
+
+    def test_ladder_tenor_stays_on_cancel_queue(self):
+        offer = _Offer(2, _apy(7.11), 7)
+        kept, cancel = self._buckets([offer], _apy(7.11))
+        self.assertEqual(kept, [])
+        self.assertEqual(cancel, [offer])
+
+
+class TestPrepositionTenorValidation(unittest.TestCase):
+    def test_defaults_validate(self):
+        s._validate_config()
+
+    def test_rejects_ladder_tenors(self):
+        for name in ("PREPOSITION_LOW_RATE_PERIOD", "PREPOSITION_PERIOD"):
+            for period in s._LADDER_PERIODS:
+                with self.subTest(name=name, period=period):
+                    with mock.patch.object(s, name, period):
+                        with self.assertRaisesRegex(ValueError, "ladder tenor"):
+                            s._validate_config()
 
 
 class TestSpikeLevels(unittest.TestCase):
