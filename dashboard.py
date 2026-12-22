@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
+import ssl
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import certifi
+
+import altair as alt
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -51,6 +57,77 @@ def _require_dashboard_auth() -> str:
 
 def _daily_rate_to_apy_pct(rate: float) -> float:
     return round(max(rate, 0.0) * 365.0 * 100.0, 4)
+
+
+_PUBLIC_API = "https://api-pub.bitfinex.com"
+_PUBLIC_SSL = ssl.create_default_context(cafile=certifi.where())
+_RATE_CURVE_SERIES = (
+    ("USD", "fUSD", "a30:p2:p30", "2–30 天"),
+    ("USD", "fUSD", "p2", "2 天"),
+    ("USDt", "fUST", "a30:p2:p30", "2–30 天"),
+    ("USDt", "fUST", "p2", "2 天"),
+)
+
+
+def _fetch_hourly_candles(symbol: str, period_key: str, days: int) -> list:
+    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms = end_ms - int(days) * _MS_DAY
+    key = f"trade:1h:{symbol}:{period_key}"
+    url = (
+        f"{_PUBLIC_API}/v2/candles/{key}/hist"
+        f"?start={start_ms}&end={end_ms}&limit=10000&sort=1"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "bf-lending-bot-dashboard"})
+    with urllib.request.urlopen(req, timeout=20, context=_PUBLIC_SSL) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, list):
+        return []
+    return data
+
+
+@st.cache_data(ttl=60)
+def _rate_curve_frame(days: int) -> pd.DataFrame:
+    rows = []
+    errors = []
+    for label, symbol, period_key, tenor in _RATE_CURVE_SERIES:
+        try:
+            candles = _fetch_hourly_candles(symbol, period_key, days)
+        except Exception as e:
+            errors.append(f"{label} {tenor}: {e}")
+            continue
+        for row in candles:
+            try:
+                mts = int(row[0])
+                close = float(row[2])
+                high = float(row[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if close <= 0 and high <= 0:
+                continue
+            when = _mts_to_local(mts).replace(tzinfo=None)
+            if close > 0:
+                rows.append(
+                    {
+                        "時間": when,
+                        "年化 %": _daily_rate_to_apy_pct(close),
+                        "日利率 %": round(max(close, 0.0) * 100.0, 4),
+                        "曲線": f"{label} {tenor} 收盤",
+                        "幣種": label,
+                    }
+                )
+            if high > 0:
+                rows.append(
+                    {
+                        "時間": when,
+                        "年化 %": _daily_rate_to_apy_pct(high),
+                        "日利率 %": round(max(high, 0.0) * 100.0, 4),
+                        "曲線": f"{label} {tenor} 高點",
+                        "幣種": label,
+                    }
+                )
+    if not rows and errors:
+        raise RuntimeError("；".join(errors))
+    return pd.DataFrame(rows)
 
 
 @st.cache_data(ttl=30)
@@ -567,6 +644,119 @@ def _render_fuly_metric_row(
     )
 
 
+def _rate_hover_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, str, str]]]:
+    wide = df.pivot_table(
+        index="時間",
+        columns="曲線",
+        values=["年化 %", "日利率 %"],
+        aggfunc="last",
+    )
+    fields: list[tuple[str, str, str]] = []
+    renamed = {}
+    for idx, (metric, name) in enumerate(wide.columns):
+        key = f"v{idx}"
+        renamed[(metric, name)] = key
+        fields.append((key, str(name), str(metric)))
+    wide.columns = [renamed[col] for col in wide.columns]
+    return wide.reset_index(), fields
+
+
+def _rate_line_chart(df: pd.DataFrame, title: str) -> None:
+    if df.empty:
+        st.info(f"{title}：這段期間沒有 K 線。")
+        return
+    wide, fields = _rate_hover_frame(df)
+    nearest = alt.selection_point(
+        nearest=True,
+        on="pointerover",
+        fields=["時間"],
+        empty=False,
+        clear="pointerout",
+    )
+    lines = (
+        alt.Chart(df)
+        .mark_line()
+        .encode(
+            x=alt.X("時間:T", title="時間"),
+            y=alt.Y("年化 %:Q", title="年化 %"),
+            color=alt.Color("曲線:N", title=""),
+        )
+    )
+    points = lines.mark_point(filled=True, size=42).encode(
+        opacity=alt.when(nearest).then(alt.value(1)).otherwise(alt.value(0))
+    )
+    tips = [alt.Tooltip("時間:T", title="時間", format="%Y-%m-%d %H:%M")]
+    for key, name, metric in fields:
+        tips.append(
+            alt.Tooltip(
+                f"{key}:Q",
+                title=f"{name} {metric}",
+                format=".4f" if metric.startswith("日") else ".2f",
+            )
+        )
+    selectors = (
+        alt.Chart(wide)
+        .mark_point(opacity=0, size=140)
+        .encode(x="時間:T")
+        .add_params(nearest)
+    )
+    rule = (
+        alt.Chart(wide)
+        .mark_rule(color="#9ca3af")
+        .encode(
+            x="時間:T",
+            opacity=alt.when(nearest).then(alt.value(0.55)).otherwise(alt.value(0)),
+            tooltip=tips,
+        )
+    )
+    chart = alt.layer(lines, selectors, points, rule).properties(height=280, title=title)
+    st.altair_chart(chart, width="stretch")
+
+
+def _render_rate_curve() -> None:
+    st.markdown(
+        """
+        <p class="dashboard-title" style="font-size:1.15rem;margin:1.1rem 0 0.35rem 0;">利率曲線</p>
+        <p style="color:#9ca3af;font-size:0.9rem;margin:0 0 0.75rem;">
+        公開小時 K 線，年化＝日利率 × 365。收盤接近多數成交；高點是該小時最高成交，預掛利率看的是 2–30 天高點。</p>
+        """,
+        unsafe_allow_html=True,
+    )
+    c_days, c_ccy = st.columns([1.35, 1])
+    with c_days:
+        days = st.slider("回看天數", 3, 30, 14, key="rate_curve_days")
+    with c_ccy:
+        scope = st.segmented_control(
+            "顯示幣種",
+            options=["同時顯示", "USD", "USDt"],
+            default="同時顯示",
+            required=True,
+            key="rate_curve_currency",
+        )
+    try:
+        curve = _rate_curve_frame(int(days))
+    except Exception as e:
+        st.warning(f"無法取得利率曲線：{e}")
+        return
+    if curve.empty:
+        st.warning("這段期間沒有可用的利率 K 線。")
+        return
+    if scope in ("USD", "USDt"):
+        curve = curve[curve["幣種"] == scope]
+        if curve.empty:
+            st.warning(f"這段期間沒有 {scope} 的利率 K 線。")
+            return
+
+    close_df = curve[curve["曲線"].str.endswith("收盤")]
+    high_df = curve[curve["曲線"].str.endswith("高點")]
+    _rate_line_chart(close_df, "小時收盤年化")
+    _rate_line_chart(high_df, "小時高點年化")
+    st.caption(
+        "2–30 天高點對應預掛定價用的 K 線；2 天高點用來對照 2 天梯子上緣。"
+        " 高點常被少數尖峰成交拉高，所以會遠高於同一小時的收盤。"
+    )
+
+
 def _render_market_section_bottom() -> None:
     st.markdown(
         """
@@ -633,6 +823,7 @@ def main():
         if st.button("重新整理", width="stretch"):
             _snapshot.clear()
             _public_funding_tickers.clear()
+            _rate_curve_frame.clear()
             st.rerun()
     with h3:
         st.markdown("")
@@ -781,6 +972,7 @@ def main():
 
     st.divider()
     _render_market_section_bottom()
+    _render_rate_curve()
 
 
 if __name__ == "__main__":
