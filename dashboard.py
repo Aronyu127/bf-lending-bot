@@ -697,7 +697,10 @@ def _rate_line_chart(df: pd.DataFrame, title: str) -> None:
     selectors = (
         alt.Chart(wide)
         .mark_point(opacity=0, size=140)
-        .encode(x="時間:T")
+        .encode(
+            x="時間:T",
+            tooltip=tips,
+        )
         .add_params(nearest)
     )
     rule = (
